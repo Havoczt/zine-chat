@@ -96,6 +96,11 @@ dialog input{display:block;width:100%;margin-top:6px;padding:10px 14px;border:1p
 dialog input:focus{border-color:var(--brand)}
 dialog menu{display:flex;justify-content:flex-end;gap:12px;margin-top:20px}
 
+.msg>img,#members img,.profile img{object-fit:cover}
+.pfp{display:flex;align-items:center;gap:12px;margin-top:16px;font-size:12px}
+.pfp img{width:56px;height:56px;border-radius:14px;flex:none;background:var(--input)}
+.pfp label{flex:1;min-width:0}
+.pfp input{font-size:12px}
 #toast{position:fixed;left:50%;bottom:88px;translate:-50% 12px;padding:8px 16px;border-radius:12px;background:var(--text);color:var(--bg);font:500 12px var(--mono);box-shadow:3px 3px 0 var(--brand);opacity:0;pointer-events:none;transition:.3s var(--spring);z-index:60}
 #toast.show{opacity:1;translate:-50% 0}
 #menu-btn,#backdrop{display:none}
@@ -171,6 +176,11 @@ dialog menu{display:flex;justify-content:flex-end;gap:12px;margin-top:20px}
     <span class="label">Profile</span>
     <h3>Your signature</h3>
     <label class="label">Display name<input name="name" maxlength="32" required></label>
+    <div class="pfp">
+      <img id="pfp-preview" alt="Your picture">
+      <label class="label">Picture<input type="file" id="pfp-file" accept="image/*"></label>
+      <button type="button" id="pfp-remove">Remove</button>
+    </div>
     <menu><button type="button" id="signout" hidden>Sign out</button><button type="button" data-close>Cancel</button><button class="primary" value="ok">Save</button></menu>
   </form>
 </dialog>

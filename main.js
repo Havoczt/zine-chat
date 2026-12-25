@@ -29,6 +29,14 @@ function el(tag, props = {}, ...children) {
 const avatarFor = (name) =>
   `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(name)}&backgroundColor=e05a40`;
 
+// Uploaded pictures are small JPEG data URLs. Anything else falls back to the cartoon.
+const isPhoto = (s) => typeof s === 'string' && s.startsWith('data:image/jpeg;base64,');
+const avatarOf = (uid, name) => (isPhoto(state.photos[uid]) ? state.photos[uid] : avatarFor(name));
+
+function loadPhoto() {
+  try { return localStorage.getItem('zine-photo') || ''; } catch { return ''; }
+}
+
 function loadName() {
   try { return localStorage.getItem('zine-name') || 'Guest'; } catch { return 'Guest'; }
 }
@@ -50,6 +58,7 @@ const state = {
   roomId: 'lobby',
   voiceId: null,
   query: '',
+  photos: { me: loadPhoto() }, // uid -> picture
   local: {} // roomId -> messages (offline mode, plus private notes)
 };
 
@@ -108,6 +117,16 @@ function gate(text, canSignIn = false) {
   if (!$('login-dialog').open) $('login-dialog').showModal();
 }
 
+function watchPhotos(fs, db) {
+  fs.onSnapshot(fs.collection(db, ...path('nexus_profiles')), (snap) => {
+    state.photos = Object.fromEntries(snap.docs.map((d) => [d.id, d.data().photo]));
+    renderMe();
+    for (const img of $('feed').querySelectorAll('img[data-uid]')) {
+      img.src = avatarOf(img.dataset.uid, img.dataset.name);
+    }
+  }, fail('Could not load pictures.'));
+}
+
 function start(fs, db, user) {
   state.me.id = user.uid;
   let ready = false;
@@ -125,6 +144,8 @@ function start(fs, db, user) {
     cloud = { fs, db };
     $('login-dialog').close();
     $('signout').hidden = false;
+    watchPhotos(fs, db);
+    renderMe();
     openRoom();
     toast('Real-time sync connected!');
     if (state.me.name === 'Guest') {
@@ -232,8 +253,11 @@ function createMessage(msg) {
     del.onclick = () => remove(msg.id);
     actions.append(del);
   }
+  const avatar = el('img', { src: avatarOf(msg.authorId, name), alt: '', loading: 'lazy' });
+  avatar.dataset.uid = msg.authorId;
+  avatar.dataset.name = name;
   return el('article', { className: 'msg' },
-    el('img', { src: avatarFor(name), alt: '', loading: 'lazy' }),
+    avatar,
     el('div', { className: 'body' },
       el('span', { className: 'who', textContent: name }),
       el('time', { textContent: formatTime(msg.createdAt) }),
@@ -307,7 +331,7 @@ function renderMessages(animate = true) {
 }
 
 function renderMe() {
-  const src = avatarFor(state.me.name);
+  const src = avatarOf(state.me.id, state.me.name);
   $('me-name').textContent = state.me.name;
   $('me-avatar').src = src;
   $('members').replaceChildren(el('img', { src, alt: state.me.name, title: state.me.name }));
@@ -438,12 +462,58 @@ function openDialog(id) {
   dialog.returnValue = '';
   const named = id === 'settings-dialog' && state.me.name !== 'Guest';
   dialog.querySelector('input').value = named ? state.me.name : '';
+  if (id === 'settings-dialog') {
+    pickedPhoto = null;
+    $('pfp-file').value = '';
+    $('pfp-preview').src = avatarOf(state.me.id, state.me.name);
+  }
   dialog.showModal();
 }
 
 document.querySelectorAll('[data-close]').forEach((b) => (b.onclick = () => b.closest('dialog').close()));
 $('login-dialog').oncancel = (e) => e.preventDefault();
 $('login-dialog').onclose = () => { if (!cloud && firebaseConfig) $('login-dialog').showModal(); };
+let pickedPhoto = null; // null = unchanged, '' = remove
+
+// Centre-crop to a 96px square so it stays a few KB.
+async function shrink(file) {
+  const img = await createImageBitmap(file);
+  const side = Math.min(img.width, img.height);
+  const canvas = el('canvas', { width: 96, height: 96 });
+  canvas.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 96, 96);
+  return canvas.toDataURL('image/jpeg', 0.8);
+}
+
+$('pfp-file').onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    pickedPhoto = await shrink(file);
+    $('pfp-preview').src = pickedPhoto;
+  } catch (err) {
+    fail('Could not read that image.')(err);
+  }
+};
+
+$('pfp-remove').onclick = () => {
+  pickedPhoto = '';
+  $('pfp-file').value = '';
+  $('pfp-preview').src = avatarFor(state.me.name);
+};
+
+async function savePhoto(photo) {
+  if (cloud) {
+    const { fs, db } = cloud;
+    await fs.setDoc(fs.doc(db, ...path('nexus_profiles'), state.me.id), { photo })
+      .catch(fail('Could not save picture. Check the rules.'));
+  } else {
+    state.photos[state.me.id] = photo;
+    try { localStorage.setItem('zine-photo', photo); } catch {}
+    renderMe();
+    openRoom();
+  }
+}
+
 $('menu-btn').onclick = () => drawer(true);
 $('backdrop').onclick = () => drawer(false);
 document.addEventListener('keydown', (e) => e.key === 'Escape' && drawer(false));
@@ -480,6 +550,7 @@ $('settings-dialog').onclose = (e) => {
   try { localStorage.setItem('zine-name', name); } catch {}
   renderMe();
   toast('Profile updated!');
+  if (pickedPhoto !== null) savePhoto(pickedPhoto);
 };
 
 renderMe();

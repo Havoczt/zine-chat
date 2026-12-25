@@ -20,6 +20,14 @@ service cloud.firestore {
           && request.resource.data.channels is list
           && request.resource.data.channels.size() == 2;
       }
+      match /nexus_profiles/{uid} {
+        allow read: if member();
+        allow create, update: if member()
+          && uid == request.auth.uid
+          && request.resource.data.keys().hasOnly(['photo'])
+          && request.resource.data.photo is string
+          && request.resource.data.photo.size() <= 20000;
+      }
       match /nexus_messages/{id} {
         allow read: if member();
         allow create: if member()
