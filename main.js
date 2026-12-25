@@ -58,6 +58,7 @@ const state = {
   roomId: 'lobby',
   voiceId: null,
   query: '',
+  isAdmin: false,
   photos: { me: loadPhoto() }, // uid -> picture
   local: {} // roomId -> messages (offline mode, plus private notes)
 };
@@ -101,7 +102,15 @@ async function initCloud() {
       // Old anonymous sessions count as signed out.
       if (!user || user.isAnonymous) return gate('Use the Google account you were invited with.', true);
       gate('Checking the guest list…');
-      start(fs, db, user);
+      // Admin = your own guest-list entry has admin: true (set in the Firebase console only).
+      fs.getDoc(fs.doc(db, 'allowlist', user.email))
+        .then((snap) => snap.data()?.admin === true, () => false)
+        .then((admin) => {
+          state.isAdmin = admin;
+          $('console-btn').hidden = !admin;
+          adminCtx = { fs, db, email: user.email };
+          start(fs, db, user);
+        });
     });
   } catch (err) {
     console.error(err);
@@ -248,7 +257,7 @@ function createMessage(msg) {
     b.onclick = () => react(msg.id, emoji);
     return b;
   }));
-  if (isPrivate() || msg.authorId === state.me.id) {
+  if (isPrivate() || state.isAdmin || msg.authorId === state.me.id) {
     const del = el('button', { textContent: '🗑️', title: 'Delete message' });
     del.onclick = () => remove(msg.id);
     actions.append(del);
@@ -447,6 +456,110 @@ function toast(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), 2500);
 }
+
+/* ---------- admin console ---------- */
+
+// The Firestore rules enforce admin rights. This UI is only a front end.
+let adminCtx = null;
+
+function print(line = '') {
+  const out = $('console-out');
+  out.append(line + '\n');
+  out.scrollTop = out.scrollHeight;
+}
+
+const col = (name) => adminCtx.fs.collection(adminCtx.db, ...path(name));
+
+async function deleteAll(docs) {
+  for (let i = 0; i < docs.length; i += 50) {
+    await Promise.all(docs.slice(i, i + 50).map((d) => adminCtx.fs.deleteDoc(d.ref)));
+  }
+}
+
+const messagesIn = async (roomId) => (await adminCtx.fs.getDocs(
+  adminCtx.fs.query(col('nexus_messages'), adminCtx.fs.where('channelId', '==', roomId)))).docs;
+
+const COMMANDS = {
+  help() {
+    print('users              list the guest list');
+    print('add <email>        let someone in');
+    print('kick <email>       remove someone');
+    print('clear              delete all messages in this room');
+    print('wipe               delete all messages everywhere');
+    print('spaces             list spaces');
+    print('rmspace <name>     delete a space and its messages');
+    print('cls                clear the screen');
+  },
+  cls() { $('console-out').textContent = ''; },
+  async users() {
+    const { docs } = await adminCtx.fs.getDocs(adminCtx.fs.collection(adminCtx.db, 'allowlist'));
+    for (const d of docs) print(d.id + (d.data().admin === true ? '  [admin]' : ''));
+  },
+  async add(email) {
+    if (!/^[^@\s/]+@[^@\s/]+\.[^@\s/]+$/.test(email)) return print('usage: add <email>');
+    const ref = adminCtx.fs.doc(adminCtx.db, 'allowlist', email);
+    if ((await adminCtx.fs.getDoc(ref)).exists()) return print('already on the list');
+    await adminCtx.fs.setDoc(ref, { ok: true });
+    print(`added ${email}`);
+  },
+  async kick(email) {
+    if (!email) return print('usage: kick <email>');
+    if (email === adminCtx.email.toLowerCase()) return print("you can't kick yourself");
+    const ref = adminCtx.fs.doc(adminCtx.db, 'allowlist', email);
+    if (!(await adminCtx.fs.getDoc(ref)).exists()) return print('not on the list');
+    await adminCtx.fs.deleteDoc(ref);
+    print(`removed ${email}`);
+  },
+  async clear() {
+    if (isPrivate()) return print('notes only live on this device. reload to clear them');
+    if (!confirm(`Delete ALL messages in #${room().name}?`)) return print('cancelled');
+    const docs = await messagesIn(state.roomId);
+    await deleteAll(docs);
+    print(`deleted ${docs.length} messages`);
+  },
+  async wipe() {
+    if (!confirm('Delete EVERY message in every room? No undo.')) return print('cancelled');
+    const { docs } = await adminCtx.fs.getDocs(col('nexus_messages'));
+    await deleteAll(docs);
+    print(`deleted ${docs.length} messages`);
+  },
+  spaces() {
+    for (const s of state.spaces.slice(DEFAULT_SPACES.length)) print(s.name);
+    if (state.spaces.length === DEFAULT_SPACES.length) print('no custom spaces');
+  },
+  async rmspace(name) {
+    const found = state.spaces.slice(DEFAULT_SPACES.length).filter((s) => s.name.toLowerCase() === name);
+    if (!found.length) return print('no such space. try: spaces');
+    if (!confirm(`Delete ${found.length} space(s) named "${found[0].name}" and their messages?`)) return print('cancelled');
+    for (const s of found) {
+      for (const c of s.channels) await deleteAll(await messagesIn(c.id));
+      await adminCtx.fs.deleteDoc(adminCtx.fs.doc(adminCtx.db, ...path('nexus_servers'), s.id));
+    }
+    print('space deleted');
+  }
+};
+
+$('console-btn').onclick = () => {
+  if (!$('console-out').textContent) print('ZINE admin. type "help"');
+  $('console-dialog').showModal();
+  $('console-input').focus();
+};
+
+$('console-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const line = $('console-input').value.trim();
+  if (!line) return;
+  $('console-input').value = '';
+  print(`> ${line}`);
+  const [cmd, ...rest] = line.toLowerCase().split(/\s+/);
+  if (!Object.hasOwn(COMMANDS, cmd)) return print('unknown command. type "help"');
+  try {
+    await COMMANDS[cmd](rest.join(' '));
+  } catch (err) {
+    console.error(err);
+    print(`error: ${err.code || err.message}`);
+  }
+};
 
 /* ---------- events ---------- */
 

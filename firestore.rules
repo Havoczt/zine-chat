@@ -2,12 +2,26 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{db}/documents {
     // Guest list: one document per email in the "allowlist" collection.
-    // Manage it in the Firebase console only. Clients cannot read or write it.
+    // Only admins can manage it from the app.
     function member() {
       return request.auth != null
         && request.auth.token.firebase.sign_in_provider == 'google.com'
         && request.auth.token.email_verified == true
         && exists(/databases/$(db)/documents/allowlist/$(request.auth.token.email));
+    }
+
+    // Admin: add admin: true to your own entry in the Firebase console.
+    function admin() {
+      return member()
+        && get(/databases/$(db)/documents/allowlist/$(request.auth.token.email)).data.get('admin', false) == true;
+    }
+
+    match /allowlist/{email} {
+      allow get: if request.auth != null && request.auth.token.email == email;
+      allow get, list: if admin();
+      // Clients can never create or edit admins, and nobody can lock themselves out.
+      allow create: if admin() && request.resource.data.keys().hasOnly(['ok']);
+      allow delete: if admin() && request.auth.token.email != email;
     }
 
     match /artifacts/zine-self-hosted/public/data {
@@ -19,6 +33,7 @@ service cloud.firestore {
           && request.resource.data.name.size() <= 40
           && request.resource.data.channels is list
           && request.resource.data.channels.size() == 2;
+        allow delete: if admin();
       }
       match /nexus_profiles/{uid} {
         allow read: if member();
@@ -45,7 +60,7 @@ service cloud.firestore {
           && request.resource.data.reactions.keys()
                .hasOnly(['👍','❤️','🔥']);
         allow delete: if member()
-          && resource.data.authorId == request.auth.uid;
+          && (resource.data.authorId == request.auth.uid || admin());
       }
     }
   }

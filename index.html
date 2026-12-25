@@ -101,6 +101,10 @@ dialog menu{display:flex;justify-content:flex-end;gap:12px;margin-top:20px}
 .pfp img{width:56px;height:56px;border-radius:14px;flex:none;background:var(--input)}
 .pfp label{flex:1;min-width:0}
 .pfp input{font-size:12px}
+#console-dialog{width:min(640px,calc(100% - 24px));padding:14px;background:#0a0a09;font:12px var(--mono)}
+#console-out{height:50dvh;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;font:inherit;user-select:text}
+#console-form{display:flex;align-items:center;gap:8px;padding-top:10px;border-top:1px solid var(--line);color:var(--green)}
+#console-dialog input{flex:1;min-width:0;width:auto;margin:0;padding:4px;border:0;background:none;color:var(--text);font-size:16px}
 #toast{position:fixed;left:50%;bottom:88px;translate:-50% 12px;padding:8px 16px;border-radius:12px;background:var(--text);color:var(--bg);font:500 12px var(--mono);box-shadow:3px 3px 0 var(--brand);opacity:0;pointer-events:none;transition:.3s var(--spring);z-index:60}
 #toast.show{opacity:1;translate:-50% 0}
 #menu-btn,#backdrop{display:none}
@@ -131,6 +135,7 @@ dialog menu{display:flex;justify-content:flex-end;gap:12px;margin-top:20px}
   <button id="menu-btn" aria-label="Rooms">☰</button>
   <button class="logo" data-server="dm" aria-label="Notes">Z.</button>
   <nav class="pills" id="spaces"></nav>
+  <button class="pill" id="console-btn" title="Admin console" hidden>&gt;_</button>
   <button class="profile" data-open="settings-dialog">
     <img id="me-avatar" alt="">
     <span id="me-name">Guest</span>
@@ -193,6 +198,15 @@ dialog menu{display:flex;justify-content:flex-end;gap:12px;margin-top:20px}
     <button type="button" id="login-switch" hidden>Use another account</button>
     <button type="button" class="primary" id="login-btn" disabled>Sign in with Google</button>
   </menu>
+</dialog>
+
+<dialog id="console-dialog" aria-label="Admin console">
+  <pre id="console-out" aria-live="polite"></pre>
+  <form id="console-form">
+    <span>&gt;</span>
+    <input id="console-input" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go" aria-label="Command">
+    <button type="button" data-close>✕</button>
+  </form>
 </dialog>
 
 <div id="toast" role="status"></div>
