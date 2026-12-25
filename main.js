@@ -65,8 +65,10 @@ const path = (name) => ['artifacts', appId, 'public', 'data', name];
 
 /* ---------- cloud ---------- */
 
+// Cloud mode: Google sign-in, then Firestore rules check the email allowlist.
 async function initCloud() {
   if (!firebaseConfig) return;
+  gate('Connecting…');
   try {
     // Loaded only when configured, so local mode downloads no Firebase code.
     const [{ initializeApp }, authMod, fs] = await Promise.all(
@@ -74,29 +76,72 @@ async function initCloud() {
     );
     const app = initializeApp(firebaseConfig);
     const auth = authMod.getAuth(app);
-    const token = typeof __initial_auth_token !== 'undefined' && __initial_auth_token;
-    const { user } = token
-      ? await authMod.signInWithCustomToken(auth, token)
-      : await authMod.signInAnonymously(auth);
+    const db = fs.getFirestore(app);
+    const provider = new authMod.GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
 
-    cloud = { fs, db: fs.getFirestore(app) };
-    state.me.id = user.uid;
+    // Reload after sign-out so no chat data stays on screen.
+    const signOut = () => authMod.signOut(auth).then(() => location.reload()).catch(fail('Sign out failed.'));
+    $('signout').onclick = signOut;
+    $('login-switch').onclick = signOut;
+    // The popup must open straight from the tap, or browsers block it.
+    $('login-btn').onclick = () => authMod.signInWithPopup(auth, provider)
+      .catch((err) => gate(`Sign-in failed (${err.code}). Try again in Chrome or Safari.`, true));
 
-    fs.onSnapshot(fs.collection(cloud.db, ...path('nexus_servers')), (snap) => {
-      const remote = snap.docs.map((d) => {
-        const data = d.data();
-        return { id: d.id, name: String(data.name || 'Space'), channels: Array.isArray(data.channels) ? data.channels : [] };
-      });
-      state.spaces = [...DEFAULT_SPACES, ...remote];
-      if (!space()) selectSpace('home');
-      else { renderSpaces(); renderRooms(); }
-    }, fail('Could not load spaces.'));
+    authMod.onAuthStateChanged(auth, (user) => {
+      // Old anonymous sessions count as signed out.
+      if (!user || user.isAnonymous) return gate('Use the Google account you were invited with.', true);
+      gate('Checking the guest list…');
+      start(fs, db, user);
+    });
+  } catch (err) {
+    console.error(err);
+    gate('Could not reach the server. Check your connection and reload.');
+  }
+}
 
+function gate(text, canSignIn = false) {
+  $('login-status').textContent = text;
+  $('login-btn').hidden = false;
+  $('login-btn').disabled = !canSignIn;
+  $('login-switch').hidden = true;
+  if (!$('login-dialog').open) $('login-dialog').showModal();
+}
+
+function start(fs, db, user) {
+  state.me.id = user.uid;
+  let ready = false;
+  fs.onSnapshot(fs.collection(db, ...path('nexus_servers')), (snap) => {
+    const remote = snap.docs.map((d) => {
+      const data = d.data();
+      return { id: d.id, name: String(data.name || 'Space'), channels: Array.isArray(data.channels) ? data.channels : [] };
+    });
+    state.spaces = [...DEFAULT_SPACES, ...remote];
+    if (!space()) selectSpace('home');
+    else { renderSpaces(); renderRooms(); }
+
+    if (ready) return;
+    ready = true;
+    cloud = { fs, db };
+    $('login-dialog').close();
+    $('signout').hidden = false;
     openRoom();
     toast('Real-time sync connected!');
-  } catch (err) {
-    fail('Could not connect to real-time sync.')(err);
-  }
+    if (state.me.name === 'Guest') {
+      openDialog('settings-dialog');
+      $('settings-form').elements.name.value = (user.displayName || '').split(' ')[0].slice(0, 32);
+    }
+  }, (err) => {
+    console.error(err);
+    stopMessages?.();
+    cloud = null;
+    $('feed').replaceChildren();
+    gate(err.code === 'permission-denied'
+      ? `${user.email} isn't on the guest list. Ask the owner to add it, then reload.`
+      : 'Could not load ZINE. Reload to try again.');
+    $('login-btn').hidden = true;
+    $('login-switch').hidden = false;
+  });
 }
 
 const fail = (text) => (err) => { console.error(err); toast(text); };
@@ -397,6 +442,8 @@ function openDialog(id) {
 }
 
 document.querySelectorAll('[data-close]').forEach((b) => (b.onclick = () => b.closest('dialog').close()));
+$('login-dialog').oncancel = (e) => e.preventDefault();
+$('login-dialog').onclose = () => { if (!cloud && firebaseConfig) $('login-dialog').showModal(); };
 $('menu-btn').onclick = () => drawer(true);
 $('backdrop').onclick = () => drawer(false);
 document.addEventListener('keydown', (e) => e.key === 'Escape' && drawer(false));
@@ -440,4 +487,4 @@ renderSpaces();
 renderRooms();
 openRoom();
 initCloud();
-if (state.me.name === 'Guest') openDialog('settings-dialog');
+if (!firebaseConfig && state.me.name === 'Guest') openDialog('settings-dialog');

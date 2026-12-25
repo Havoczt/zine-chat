@@ -1,10 +1,19 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{db}/documents {
+    // Guest list: one document per email in the "allowlist" collection.
+    // Manage it in the Firebase console only. Clients cannot read or write it.
+    function member() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(db)/documents/allowlist/$(request.auth.token.email));
+    }
+
     match /artifacts/zine-self-hosted/public/data {
       match /nexus_servers/{id} {
-        allow read: if request.auth != null;
-        allow create: if request.auth != null
+        allow read: if member();
+        allow create: if member()
           && request.resource.data.keys().hasOnly(['name','channels'])
           && request.resource.data.name is string
           && request.resource.data.name.size() <= 40
@@ -12,8 +21,8 @@ service cloud.firestore {
           && request.resource.data.channels.size() == 2;
       }
       match /nexus_messages/{id} {
-        allow read: if request.auth != null;
-        allow create: if request.auth != null
+        allow read: if member();
+        allow create: if member()
           && request.resource.data.keys().hasOnly(['channelId',
                'authorId','authorName','content','createdAt','reactions'])
           && request.resource.data.authorId == request.auth.uid
@@ -22,12 +31,12 @@ service cloud.firestore {
           && request.resource.data.content is string
           && request.resource.data.content.size() <= 2000
           && request.resource.data.reactions == {};
-        allow update: if request.auth != null
+        allow update: if member()
           && request.resource.data.diff(resource.data)
                .affectedKeys().hasOnly(['reactions'])
           && request.resource.data.reactions.keys()
                .hasOnly(['👍','❤️','🔥']);
-        allow delete: if request.auth != null
+        allow delete: if member()
           && resource.data.authorId == request.auth.uid;
       }
     }

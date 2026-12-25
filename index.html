@@ -171,8 +171,18 @@ dialog menu{display:flex;justify-content:flex-end;gap:12px;margin-top:20px}
     <span class="label">Profile</span>
     <h3>Your signature</h3>
     <label class="label">Display name<input name="name" maxlength="32" required></label>
-    <menu><button type="button" data-close>Cancel</button><button class="primary" value="ok">Save</button></menu>
+    <menu><button type="button" id="signout" hidden>Sign out</button><button type="button" data-close>Cancel</button><button class="primary" value="ok">Save</button></menu>
   </form>
+</dialog>
+
+<dialog id="login-dialog">
+  <span class="label">Friends only</span>
+  <h3>Sign in to ZINE.</h3>
+  <p class="muted" id="login-status" role="status">Connecting…</p>
+  <menu>
+    <button type="button" id="login-switch" hidden>Use another account</button>
+    <button type="button" class="primary" id="login-btn" disabled>Sign in with Google</button>
+  </menu>
 </dialog>
 
 <div id="toast" role="status"></div>
