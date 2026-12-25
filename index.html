@@ -49,6 +49,9 @@ aside>.label{padding:0 8px 12px}
 .room.live b{color:var(--green)}
 .voice{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-radius:12px;background:rgba(61,168,117,.15);border:1px solid rgba(61,168,117,.3);animation:rise .35s var(--ease)}
 .voice[hidden]{display:none}
+.voice>div:first-child{min-width:0}
+.voice-btns{display:flex;gap:10px;flex:none;font-size:12px}
+.in-voice{padding:0 12px 4px 36px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .voice strong{display:block;color:var(--green);font-size:12px}
 .voice strong::before{content:"● ";animation:pulse 1.4s infinite}
 
@@ -148,8 +151,8 @@ dialog menu{display:flex;justify-content:flex-end;gap:12px;margin-top:20px}
     <div class="label" id="space-name"></div>
     <div id="channel-list"></div>
     <div class="voice" id="voice-bar" hidden>
-      <div><strong>Voice (UI only)</strong><span class="muted" id="voice-name"></span></div>
-      <button id="leave-voice">Leave</button>
+      <div><strong id="voice-name">Voice</strong><span class="muted" id="voice-status"></span></div>
+      <div class="voice-btns"><button id="mute-voice">Mute</button><button id="leave-voice">Leave</button></div>
     </div>
   </aside>
   <main>

@@ -43,6 +43,19 @@ service cloud.firestore {
           && request.resource.data.photo is string
           && request.resource.data.photo.size() <= 20000;
       }
+      match /nexus_voice/{session} {
+        allow read: if member();
+        allow create: if member() && request.resource.data.uid == request.auth.uid;
+        allow update: if member() && resource.data.uid == request.auth.uid
+          && request.resource.data.uid == request.auth.uid;
+        allow delete: if member() && resource.data.uid == request.auth.uid;
+      }
+      match /nexus_signals/{id} {
+        allow create: if member() && request.resource.data.fromUid == request.auth.uid
+          && request.resource.data.sdp is string
+          && request.resource.data.sdp.size() <= 20000;
+        allow read, delete: if member() && resource.data.toUid == request.auth.uid;
+      }
       match /nexus_messages/{id} {
         allow read: if member();
         allow create: if member()

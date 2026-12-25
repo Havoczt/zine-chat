@@ -9,6 +9,8 @@ const MY_FIREBASE_CONFIG = {
   appId: '1:537890601612:web:1373e1dc1cdc99f4a7d9a9'
 };
 
+import { createVoice } from './voice.js';
+
 const FIREBASE = 'https://www.gstatic.com/firebasejs/11.6.1';
 const EMOJI = ['👍', '❤️', '🔥'];
 const MAX_SHOWN = 200;
@@ -56,14 +58,14 @@ const state = {
   spaces: [...DEFAULT_SPACES],
   spaceId: 'home',
   roomId: 'lobby',
-  voiceId: null,
   query: '',
   isAdmin: false,
   photos: { me: loadPhoto() }, // uid -> picture
   local: {} // roomId -> messages (offline mode, plus private notes)
 };
 
-let cloud = null;           // { fs, db }
+let cloud = null;
+let voice = null;           // { fs, db }
 let stopMessages = null;    // unsubscribe for the open room
 let messages = [];
 const nodes = new Map();    // message id -> DOM node, so only new messages animate
@@ -91,7 +93,7 @@ async function initCloud() {
     provider.setCustomParameters({ prompt: 'select_account' });
 
     // Reload after sign-out so no chat data stays on screen.
-    const signOut = () => authMod.signOut(auth).then(() => location.reload()).catch(fail('Sign out failed.'));
+    const signOut = () => Promise.resolve(voice?.leave()).then(() => authMod.signOut(auth)).then(() => location.reload()).catch(fail('Sign out failed.'));
     $('signout').onclick = signOut;
     $('login-switch').onclick = signOut;
     // The popup must open straight from the tap, or browsers block it.
@@ -154,6 +156,7 @@ function start(fs, db, user) {
     $('login-dialog').close();
     $('signout').hidden = false;
     watchPhotos(fs, db);
+    voice = createVoice({ fs, db, path, uid: user.uid, getName: () => state.me.name, onChange: renderVoice, onError: fail });
     renderMe();
     openRoom();
     toast('Real-time sync connected!');
@@ -226,12 +229,15 @@ function renderRooms() {
   for (const [category, channels] of groups) {
     out.push(el('div', { className: 'label', textContent: category }));
     for (const c of channels) {
-      const live = state.voiceId === c.id;
+      const live = voice?.room === c.id;
       const b = el('button', {
         className: 'room' + (state.roomId === c.id ? ' active' : '') + (live ? ' live' : '')
       }, el('b', { textContent: c.type === 'voice' ? '♪' : '#' }), el('span', { textContent: c.name }));
       b.onclick = () => (c.type === 'voice' ? joinVoice(c) : selectRoom(c.id));
       out.push(b);
+      if (c.type === 'voice') {
+        for (const name of voice?.members(c.id) || []) out.push(el('div', { className: 'in-voice', textContent: name }));
+      }
     }
   }
   $('channel-list').replaceChildren(...out);
@@ -441,11 +447,18 @@ async function createSpace(name) {
 }
 
 function joinVoice(channel) {
-  state.voiceId = channel.id;
-  $('voice-name').textContent = channel.name;
-  $('voice-bar').hidden = false;
+  if (!voice) return toast('Sign in to use voice');
+  voice.join(channel.id);
+}
+
+function renderVoice() {
   renderRooms();
-  toast('Voice is not wired up yet');
+  $('voice-bar').hidden = !voice.room;
+  if (!voice.room) return;
+  const channel = state.spaces.flatMap((s) => s.channels).find((c) => c.id === voice.room);
+  $('voice-name').textContent = channel?.name || 'Voice';
+  $('voice-status').textContent = voice.status();
+  $('mute-voice').textContent = voice.muted ? 'Unmute' : 'Mute';
 }
 
 let toastTimer;
@@ -645,11 +658,8 @@ $('search').oninput = (e) => {
   renderMessages(false);
 };
 
-$('leave-voice').onclick = () => {
-  state.voiceId = null;
-  $('voice-bar').hidden = true;
-  renderRooms();
-};
+$('leave-voice').onclick = () => voice?.leave();
+$('mute-voice').onclick = () => { voice?.toggleMute(); renderVoice(); };
 
 $('space-dialog').onclose = (e) => {
   const name = $('space-form').elements.name.value.trim();
