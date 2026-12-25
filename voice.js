@@ -1,6 +1,8 @@
 // Peer-to-peer voice (full mesh, audio only). Firestore is only used for signalling.
-// STUN only: some mobile/strict networks need a TURN server added here.
-const ICE = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }] };
+// Relay only, so people in a call never see each other's IP address.
+// TURN details live in Firestore at config/turn (never in this public repo):
+//   urls (string, comma separated), username (string), credential (string)
+// No TURN config means no voice: it never falls back to a direct connection.
 const BEAT = 20000;
 const STALE = 90000;
 
@@ -11,6 +13,7 @@ export function createVoice({ fs, db, path, uid, getName, onChange, onError }) {
   let everyone = [];       // presence entries: { id, uid, room, name, at }
   let me = null;           // { session, room, stream, timer, stop }
   let joining = false;
+  let ice = null;
   let muted = false;
 
   const live = (room) => everyone.filter((p) => p.room === room && Date.now() - p.at < STALE);
@@ -47,7 +50,7 @@ export function createVoice({ fs, db, path, uid, getName, onChange, onError }) {
 
   function connect(session, seen) {
     drop(session);
-    const pc = new RTCPeerConnection(ICE);
+    const pc = new RTCPeerConnection(ice);
     const audio = Object.assign(document.createElement('audio'), { autoplay: true });
     document.body.append(audio);
     for (const track of me.stream.getTracks()) pc.addTrack(track, me.stream);
@@ -66,13 +69,15 @@ export function createVoice({ fs, db, path, uid, getName, onChange, onError }) {
     if (pc.iceGatheringState === 'complete') return resolve();
     const done = () => pc.iceGatheringState === 'complete' && resolve();
     pc.addEventListener('icegatheringstatechange', done);
-    setTimeout(resolve, 2500);
+    setTimeout(resolve, 5000);
   });
 
   async function send(to, toUid, pc) {
     await gathered(pc);
     if (!me || pc.signalingState === 'closed') return;
-    const { type, sdp } = pc.localDescription;
+    const { type } = pc.localDescription;
+    // Belt and braces: blank the "related address" some browsers attach to relay candidates.
+    const sdp = pc.localDescription.sdp.replace(/ raddr \S+ rport \d+/g, ' raddr 0.0.0.0 rport 0');
     await fs.addDoc(signals, { from: me.session, to, fromUid: uid, toUid, type, sdp });
   }
 
@@ -115,6 +120,12 @@ export function createVoice({ fs, db, path, uid, getName, onChange, onError }) {
     joining = true;
     try {
       await leave();
+      const turn = (await fs.getDoc(fs.doc(db, 'config', 'turn'))).data();
+      if (!turn?.urls) return onError('Voice is off: no TURN relay set up yet.')('missing config/turn');
+      ice = {
+        iceTransportPolicy: 'relay',
+        iceServers: [{ urls: turn.urls.split(',').map((u) => u.trim()), username: turn.username, credential: turn.credential }]
+      };
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
       });
@@ -157,7 +168,7 @@ export function createVoice({ fs, db, path, uid, getName, onChange, onError }) {
     status() {
       const states = [...peers.values()].map((p) => p.pc.connectionState);
       if (!states.length) return 'waiting for others';
-      if (states.includes('failed')) return "couldn't connect (network blocks P2P)";
+      if (states.includes('failed')) return 'relay failed, check TURN settings';
       const up = states.filter((s) => s === 'connected').length;
       return up === states.length ? `connected to ${up}` : 'connecting…';
     }

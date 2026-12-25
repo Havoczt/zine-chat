@@ -16,6 +16,11 @@ service cloud.firestore {
         && get(/databases/$(db)/documents/allowlist/$(request.auth.token.email)).data.get('admin', false) == true;
     }
 
+    // App secrets such as TURN credentials. Edit in the Firebase console only.
+    match /config/{id} {
+      allow get: if member();
+    }
+
     match /allowlist/{email} {
       allow get: if request.auth != null && request.auth.token.email == email;
       allow get, list: if admin();
