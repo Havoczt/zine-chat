@@ -1,5 +1,13 @@
-// Paste your Firebase config here to sync across friends. null = local in-memory mode.
-const MY_FIREBASE_CONFIG = null;
+// Public web config (safe to commit; access is controlled by Firestore rules).
+// Set to null for local in-memory mode.
+const MY_FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyA5cWQ7-6CTdN5tunnO-AIX1uX4LtlgxJM',
+  authDomain: 'zine-348db.firebaseapp.com',
+  projectId: 'zine-348db',
+  storageBucket: 'zine-348db.firebasestorage.app',
+  messagingSenderId: '537890601612',
+  appId: '1:537890601612:web:1373e1dc1cdc99f4a7d9a9'
+};
 
 const FIREBASE = 'https://www.gstatic.com/firebasejs/11.6.1';
 const EMOJI = ['👍', '❤️', '🔥'];
