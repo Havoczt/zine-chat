@@ -182,6 +182,11 @@ function createMessage(msg) {
     b.onclick = () => react(msg.id, emoji);
     return b;
   }));
+  if (isPrivate() || msg.authorId === state.me.id) {
+    const del = el('button', { textContent: '🗑️', title: 'Delete message' });
+    del.onclick = () => remove(msg.id);
+    actions.append(del);
+  }
   return el('article', { className: 'msg' },
     el('img', { src: avatarFor(name), alt: '', loading: 'lazy' }),
     el('div', { className: 'body' },
@@ -321,6 +326,19 @@ async function react(id, emoji) {
   }
 }
 
+async function remove(id) {
+  if (!confirm('Delete this message?')) return;
+  if (cloud && !isPrivate()) {
+    const { fs, db } = cloud;
+    // The open-room listener removes it from the feed.
+    await fs.deleteDoc(fs.doc(db, ...path('nexus_messages'), id)).catch(fail('Delete failed.'));
+  } else {
+    const i = messages.findIndex((m) => m.id === id);
+    if (i !== -1) messages.splice(i, 1);
+    renderMessages();
+  }
+}
+
 async function createSpace(name) {
   const stamp = Date.now();
   const data = {
@@ -367,14 +385,16 @@ document.addEventListener('click', (e) => {
   const server = e.target.closest('[data-server]');
   if (server) selectSpace(server.dataset.server);
   const opener = e.target.closest('[data-open]');
-  if (opener) {
-    const dialog = $(opener.dataset.open);
-    dialog.returnValue = '';
-    const input = dialog.querySelector('input');
-    input.value = opener.dataset.open === 'settings-dialog' ? state.me.name : '';
-    dialog.showModal();
-  }
+  if (opener) openDialog(opener.dataset.open);
 });
+
+function openDialog(id) {
+  const dialog = $(id);
+  dialog.returnValue = '';
+  const named = id === 'settings-dialog' && state.me.name !== 'Guest';
+  dialog.querySelector('input').value = named ? state.me.name : '';
+  dialog.showModal();
+}
 
 document.querySelectorAll('[data-close]').forEach((b) => (b.onclick = () => b.closest('dialog').close()));
 $('menu-btn').onclick = () => drawer(true);
@@ -420,3 +440,4 @@ renderSpaces();
 renderRooms();
 openRoom();
 initCloud();
+if (state.me.name === 'Guest') openDialog('settings-dialog');

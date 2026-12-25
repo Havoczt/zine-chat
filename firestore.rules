@@ -1,0 +1,35 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    match /artifacts/zine-self-hosted/public/data {
+      match /nexus_servers/{id} {
+        allow read: if request.auth != null;
+        allow create: if request.auth != null
+          && request.resource.data.keys().hasOnly(['name','channels'])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() <= 40
+          && request.resource.data.channels is list
+          && request.resource.data.channels.size() == 2;
+      }
+      match /nexus_messages/{id} {
+        allow read: if request.auth != null;
+        allow create: if request.auth != null
+          && request.resource.data.keys().hasOnly(['channelId',
+               'authorId','authorName','content','createdAt','reactions'])
+          && request.resource.data.authorId == request.auth.uid
+          && request.resource.data.authorName is string
+          && request.resource.data.authorName.size() <= 32
+          && request.resource.data.content is string
+          && request.resource.data.content.size() <= 2000
+          && request.resource.data.reactions == {};
+        allow update: if request.auth != null
+          && request.resource.data.diff(resource.data)
+               .affectedKeys().hasOnly(['reactions'])
+          && request.resource.data.reactions.keys()
+               .hasOnly(['👍','❤️','🔥']);
+        allow delete: if request.auth != null
+          && resource.data.authorId == request.auth.uid;
+      }
+    }
+  }
+}
