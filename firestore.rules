@@ -61,24 +61,67 @@ service cloud.firestore {
           && request.resource.data.sdp.size() <= 20000;
         allow read, delete: if member() && resource.data.toUid == request.auth.uid;
       }
+      // Typing presence: one doc per user per channel, "I was typing in X at time T".
+      // Self-authored only, auto-expired client-side by age (see nexus_typing in main.js).
+      match /nexus_typing/{id} {
+        allow read: if member();
+        allow create, update: if member()
+          && request.resource.data.keys().hasOnly(['uid','channelId','name','at'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.channelId is string
+          && request.resource.data.name is string
+          && request.resource.data.name.size() <= 32;
+        allow delete: if member() && resource.data.uid == request.auth.uid;
+      }
       match /nexus_messages/{id} {
         allow read: if member();
+        // replyTo/replyAuthor/replySnippet: a denormalized copy of the quoted message,
+        // written once at send time, so opening a reply never needs a second read.
+        // mentions: uids extracted client-side from @name tokens, for highlighting only
+        // (never used to grant access — everyone in a room can already read every
+        // message in it, so a mention is a convenience, not a permission).
+        // imageUrl: a small JPEG data URL, same pattern/size cap as profile photos.
         allow create: if member()
           && request.resource.data.keys().hasOnly(['channelId',
-               'authorId','authorName','content','createdAt','reactions'])
+               'authorId','authorName','content','createdAt','reactions',
+               'replyTo','replyAuthor','replySnippet','mentions','imageUrl'])
           && request.resource.data.authorId == request.auth.uid
           && request.resource.data.authorName is string
           && request.resource.data.authorName.size() <= 32
           && request.resource.data.content is string
           && request.resource.data.content.size() <= 2000
-          && request.resource.data.reactions == {};
-        allow update: if member()
-          && request.resource.data.diff(resource.data)
-               .affectedKeys().hasOnly(['reactions'])
-          && request.resource.data.reactions.keys()
-               .hasOnly(['👍','❤️','🔥']);
+          && request.resource.data.reactions == {}
+          && (!('replyTo' in request.resource.data) || request.resource.data.replyTo is string)
+          && (!('replyAuthor' in request.resource.data) || request.resource.data.replyAuthor.size() <= 32)
+          && (!('replySnippet' in request.resource.data) || request.resource.data.replySnippet.size() <= 160)
+          && (!('mentions' in request.resource.data)
+               || (request.resource.data.mentions is list && request.resource.data.mentions.size() <= 20))
+          && (!('imageUrl' in request.resource.data)
+               || (request.resource.data.imageUrl is string && request.resource.data.imageUrl.size() <= 260000));
+        // Edits: only the author, only the text + a server-trustworthy editedAt, reactions
+        // untouched. Reactions: anyone, only the reactions map, emoji allowlist as before.
+        allow update: if member() && (
+          (resource.data.authorId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['content','editedAt'])
+            && request.resource.data.content is string
+            && request.resource.data.content.size() <= 2000
+            && request.resource.data.editedAt is number)
+          ||
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions'])
+            && request.resource.data.reactions.keys().hasOnly(['👍','❤️','🔥']))
+        );
         allow delete: if member()
           && (resource.data.authorId == request.auth.uid || admin());
+      }
+      // Per-device last-read marker, used only to compute unread counts/dots locally.
+      // Self-authored only; nobody can see or infer another user's read state from this.
+      match /nexus_reads/{id} {
+        allow read, delete: if member() && resource.data.uid == request.auth.uid;
+        allow create, update: if member()
+          && request.resource.data.keys().hasOnly(['uid','channelId','at'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.channelId is string
+          && request.resource.data.at is number;
       }
     }
   }

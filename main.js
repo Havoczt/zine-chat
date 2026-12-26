@@ -28,8 +28,40 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+// Respect the OS "reduce motion" setting everywhere we gate animation in JS.
+const motionOk = () => !matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// Local, dependency-free fallback avatar: an initial on a colored circle, built as an
+// inline SVG data URI. Used whenever no photo is set, or if the remote avatar service
+// (DiceBear) is unreachable — so a broken-image icon is never shown.
+const AVATAR_PALETTE = ['#E05A40', '#3DA875', '#4C8BF5', '#C8954B', '#8D6AE0', '#D1495B'];
+function hashStr(s) {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+  return Math.abs(h);
+}
+function initialAvatar(name) {
+  const clean = String(name || '?').trim();
+  const letter = (clean[0] || '?').toUpperCase();
+  const color = AVATAR_PALETTE[hashStr(clean) % AVATAR_PALETTE.length];
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">`
+    + `<rect width="64" height="64" rx="16" fill="${color}"/>`
+    + `<text x="32" y="33" dy=".36em" text-anchor="middle" `
+    + `font-family="Space Grotesk, sans-serif" font-size="28" font-weight="600" fill="#fff">${letter}</text>`
+    + `</svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
 const avatarFor = (name) =>
   `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(name)}&backgroundColor=e05a40`;
+
+// Wire up a graceful fallback on any <img> using a remote avatar: if it fails to load
+// (offline, blocked, DiceBear down), swap to the local initials avatar instead of
+// leaving a broken-image icon on screen.
+function withAvatarFallback(img, name) {
+  img.onerror = () => { img.onerror = null; img.src = initialAvatar(name); };
+  return img;
+}
 
 // Uploaded pictures are small JPEG data URLs. Anything else falls back to the cartoon.
 const isPhoto = (s) => typeof s === 'string' && s.startsWith('data:image/jpeg;base64,');
@@ -41,6 +73,16 @@ function loadPhoto() {
 
 function loadName() {
   try { return localStorage.getItem('zine-name') || 'Guest'; } catch { return 'Guest'; }
+}
+
+// Unread tracking lives entirely on-device: a per-room "I last read up to time T" map.
+// Simpler and more private than syncing read-state through Firestore, and it's exactly
+// how zine-name/zine-photo already work, so it matches the rest of the app's pattern.
+function loadLastRead() {
+  try { return JSON.parse(localStorage.getItem('zine-last-read') || '{}'); } catch { return {}; }
+}
+function saveLastRead() {
+  try { localStorage.setItem('zine-last-read', JSON.stringify(state.lastRead)); } catch {}
 }
 
 const DEFAULT_SPACES = [
@@ -61,7 +103,10 @@ const state = {
   query: '',
   isAdmin: false,
   photos: { me: loadPhoto() }, // uid -> picture
-  local: {} // roomId -> messages (offline mode, plus private notes)
+  local: {}, // roomId -> messages (offline mode, plus private notes)
+  replyTo: null,   // message being replied to, or null
+  attach: null,    // pending image attachment (data URL), or null
+  lastRead: loadLastRead() // roomId -> timestamp, for unread badges
 };
 
 let cloud = null;
@@ -69,6 +114,17 @@ let voice = null;           // { fs, db }
 let stopMessages = null;    // unsubscribe for the open room
 let messages = [];
 const nodes = new Map();    // message id -> DOM node, so only new messages animate
+let knownSpaceIds = new Set(state.spaces.map((s) => s.id)); // so only newly-created spaces get an entry pop
+const unreadCounts = {};        // roomId -> number of unread messages, for sidebar badges
+
+/* ---------- typing indicator ---------- */
+const TYPING_TTL = 6000;     // how long a "typing" doc counts as current
+const TYPING_RENEW = 2500;   // how often we refresh it while the user keeps typing
+let stopTyping = null;       // unsubscribe for the open room's typing presence
+let typingTimer = null;      // renew-while-typing interval
+let typingStopTimer = null;  // "they paused" fallback
+let typingDocId = null;      // our own typing doc id for the current room
+let typingNow = [];          // other people's live typing entries for the open room
 
 const space = () => state.spaces.find((s) => s.id === state.spaceId);
 const room = () => space()?.channels.find((c) => c.id === state.roomId);
@@ -133,7 +189,9 @@ function watchPhotos(fs, db) {
     state.photos = Object.fromEntries(snap.docs.map((d) => [d.id, d.data().photo]));
     renderMe();
     for (const img of $('feed').querySelectorAll('img[data-uid]')) {
+      img.onerror = null;
       img.src = avatarOf(img.dataset.uid, img.dataset.name);
+      withAvatarFallback(img, img.dataset.name);
     }
   }, fail('Could not load pictures.'));
 }
@@ -156,6 +214,7 @@ function start(fs, db, user) {
     $('login-dialog').close();
     $('signout').hidden = false;
     watchPhotos(fs, db);
+    watchUnread(fs, db);
     voice = createVoice({ fs, db, path, uid: user.uid, getName: () => state.me.name, onChange: renderVoice, onError: fail });
     renderMe();
     openRoom();
@@ -183,9 +242,14 @@ const fail = (text) => (err) => { console.error(err); toast(text); };
 function openRoom() {
   stopMessages?.();
   stopMessages = null;
+  stopTypingHere();
+  cancelReply();
+  cancelAttach();
   nodes.clear();
   $('feed').replaceChildren();
   renderHeader();
+  animateRoomEnter();
+  markRead();
 
   if (cloud && !isPrivate()) {
     messages = [];
@@ -198,21 +262,139 @@ function openRoom() {
         .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
       renderMessages(!first);
       first = false;
+      if (!first) markRead(); // keep the open room's own badge at zero as new messages arrive
     }, fail('Could not load messages.'));
+    watchTyping(fs, db, state.roomId);
   } else {
     messages = state.local[state.roomId] ||= [];
   }
-  renderMessages(false);
+  renderMessages(false, true);
+}
+
+// Watch who else is "typing" in this room: other people's presence docs, filtered to
+// this channel and to ones that are still fresh (no cloud function needed — stale
+// entries are simply ignored client-side, and writers delete their own doc on stop/send).
+function watchTyping(fs, db, roomId) {
+  const q = fs.query(fs.collection(db, ...path('nexus_typing')), fs.where('channelId', '==', roomId));
+  stopTyping = fs.onSnapshot(q, (snap) => {
+    typingNow = snap.docs.map((d) => d.data()).filter((t) => t.uid !== state.me.id);
+    renderTyping();
+  }, () => {}); // typing is decorative — never surface an error toast for it
+}
+
+function stopTypingHere() {
+  stopTyping?.();
+  stopTyping = null;
+  typingNow = [];
+  clearTimeout(typingStopTimer);
+  clearTypingSoon();
+  typingDocId = null; // the doc id is per-room; switching rooms starts a fresh one
+  renderTyping();
+}
+
+addEventListener('pagehide', () => clearTypingSoon());
+
+setInterval(() => { if (typingNow.length) renderTyping(); }, 2000);
+
+function renderTyping() {
+  const row = $('typing-row');
+  const live = typingNow.filter((t) => Date.now() - (t.at || 0) < TYPING_TTL);
+  if (!live.length) return row.classList.remove('show');
+  const names = live.map((t) => String(t.name || 'Someone').split(' ')[0]);
+  const text = names.length === 1 ? `${names[0]} is typing`
+    : names.length === 2 ? `${names[0]} and ${names[1]} are typing`
+    : names.length === 3 ? `${names[0]}, ${names[1]} and ${names[2]} are typing`
+    : `${names.length} people are typing`;
+  $('typing-names').textContent = text;
+  row.classList.add('show');
+}
+
+// Called as the user types. Writes/refreshes a tiny presence doc at most once per
+// TYPING_RENEW interval (not on every keystroke), and clears itself after a short pause
+// or on send — so a closed tab or crashed browser just ages out via TYPING_TTL instead
+// of needing any cleanup job.
+function noteTyping() {
+  clearTimeout(typingStopTimer);
+  typingStopTimer = setTimeout(clearTypingSoon, TYPING_TTL - 500);
+  if (typingTimer || !cloud || isPrivate()) return;
+  pushTyping();
+  typingTimer = setInterval(pushTyping, TYPING_RENEW);
+}
+
+function pushTyping() {
+  if (!cloud || isPrivate()) return;
+  const { fs, db } = cloud;
+  typingDocId ||= `${state.me.id}_${state.roomId}`;
+  fs.setDoc(fs.doc(db, ...path('nexus_typing'), typingDocId), {
+    uid: state.me.id, channelId: state.roomId, name: state.me.name, at: Date.now()
+  }).catch(() => {});
+}
+
+function clearTypingSoon() {
+  clearInterval(typingTimer);
+  typingTimer = null;
+  if (cloud && typingDocId) {
+    const { fs, db } = cloud;
+    fs.deleteDoc(fs.doc(db, ...path('nexus_typing'), typingDocId)).catch(() => {});
+  }
+}
+
+/* ---------- unread badges ---------- */
+
+// Mark the currently open room read up to "now", and clear its badge immediately
+// (optimistic — feels instant rather than waiting on the listener below to catch up).
+function markRead(roomId = state.roomId) {
+  state.lastRead[roomId] = Date.now();
+  saveLastRead();
+  delete unreadCounts[roomId];
+  renderRooms();
+}
+
+// One listener for recent messages only (at most the last 3 days), counted per room.
+let recent = [];
+let stopUnread = null;
+
+function countUnread() {
+  for (const id of Object.keys(unreadCounts)) delete unreadCounts[id];
+  for (const m of recent) {
+    if (m.channelId === state.roomId || m.authorId === state.me.id) continue;
+    if ((m.createdAt || 0) > (state.lastRead[m.channelId] || 0)) {
+      unreadCounts[m.channelId] = (unreadCounts[m.channelId] || 0) + 1;
+    }
+  }
+  renderRooms();
+}
+
+function watchUnread(fs, db) {
+  if (stopUnread) return;
+  const since = Date.now() - 3 * 24 * 60 * 60 * 1000;
+  const q = fs.query(fs.collection(db, ...path('nexus_messages')), fs.where('createdAt', '>', since));
+  stopUnread = fs.onSnapshot(q, (snap) => {
+    recent = snap.docs.map((d) => d.data());
+    countUnread();
+  }, () => {}); // decorative, so no error toast
+}
+
+// A soft cross-fade/rise on the whole column whenever a room is opened or switched,
+// so moving between channels feels like one continuous surface rather than a jump-cut.
+function animateRoomEnter() {
+  if (!motionOk()) return;
+  const col = $('column');
+  col.classList.remove('room-enter');
+  void col.offsetWidth; // restart
+  col.classList.add('room-enter');
 }
 
 /* ---------- rendering ---------- */
 
 function renderSpaces() {
   const pills = state.spaces.map((s) => {
-    const b = el('button', { className: 'pill' + (s.id === state.spaceId ? ' active' : ''), textContent: s.name });
+    const isNew = !knownSpaceIds.has(s.id);
+    const b = el('button', { className: 'pill' + (s.id === state.spaceId ? ' active' : '') + (isNew ? ' enter' : ''), textContent: s.name });
     b.dataset.server = s.id;
     return b;
   });
+  knownSpaceIds = new Set(state.spaces.map((s) => s.id));
   const add = el('button', { className: 'pill add', textContent: '+', title: 'New Space' });
   add.dataset.open = 'space-dialog';
   $('spaces').replaceChildren(...pills, add);
@@ -230,9 +412,12 @@ function renderRooms() {
     out.push(el('div', { className: 'label', textContent: category }));
     for (const c of channels) {
       const live = voice?.room === c.id;
+      const unread = unreadCounts[c.id] || 0;
+      const kids = [el('b', { textContent: c.type === 'voice' ? '♪' : '#' }), el('span', { textContent: c.name })];
+      if (unread) kids.push(el('span', { className: 'unread-badge', textContent: unread > 9 ? '9+' : String(unread) }));
       const b = el('button', {
         className: 'room' + (state.roomId === c.id ? ' active' : '') + (live ? ' live' : '')
-      }, el('b', { textContent: c.type === 'voice' ? '♪' : '#' }), el('span', { textContent: c.name }));
+      }, ...kids);
       b.onclick = () => (c.type === 'voice' ? joinVoice(c) : selectRoom(c.id));
       out.push(b);
       if (c.type === 'voice') {
@@ -258,12 +443,24 @@ function renderHeader() {
 
 function createMessage(msg) {
   const name = String(msg.authorName || 'User');
-  const actions = el('div', { className: 'actions' }, ...EMOJI.map((emoji) => {
+  const actions = el('div', { className: 'actions' });
+  if (!isPrivate()) {
+    const reply = el('button', { textContent: '↩️', title: 'Reply' });
+    reply.onclick = () => startReply(msg);
+    actions.append(reply);
+  }
+  actions.append(...EMOJI.map((emoji) => {
     const b = el('button', { textContent: emoji, title: `React ${emoji}` });
     b.onclick = () => react(msg.id, emoji);
     return b;
   }));
-  if (isPrivate() || state.isAdmin || msg.authorId === state.me.id) {
+  const mine = msg.authorId === state.me.id;
+  if (isPrivate() || mine) {
+    const edit = el('button', { textContent: '✏️', title: 'Edit message' });
+    edit.onclick = () => startEdit(msg.id);
+    actions.append(edit);
+  }
+  if (isPrivate() || state.isAdmin || mine) {
     const del = el('button', { textContent: '🗑️', title: 'Delete message' });
     del.onclick = () => remove(msg.id);
     actions.append(del);
@@ -271,21 +468,86 @@ function createMessage(msg) {
   const avatar = el('img', { src: avatarOf(msg.authorId, name), alt: '', loading: 'lazy' });
   avatar.dataset.uid = msg.authorId;
   avatar.dataset.name = name;
-  return el('article', { className: 'msg' },
-    avatar,
-    el('div', { className: 'body' },
-      el('span', { className: 'who', textContent: name }),
-      el('time', { textContent: formatTime(msg.createdAt) }),
-      el('p', {}, ...formatText(String(msg.content || ''))),
-      el('div', { className: 'reactions' })
-    ),
-    actions
+  withAvatarFallback(avatar, name);
+
+  const body = el('div', { className: 'body' },
+    el('span', { className: 'who', textContent: name }),
+    el('time', { textContent: formatTime(msg.createdAt) }),
   );
+  if (msg.editedAt) body.append(el('span', { className: 'edited-tag', textContent: '(edited)' }));
+  if (msg.replyTo) {
+    const quote = el('div', { className: 'quote' },
+      el('b', { textContent: String(msg.replyAuthor || 'Someone') }),
+      el('span', { textContent: String(msg.replySnippet || '') })
+    );
+    quote.onclick = () => jumpTo(msg.replyTo);
+    body.append(quote);
+  }
+  body.append(el('p', {}, ...formatText(String(msg.content || ''), msg.mentions || [])));
+  if (isPhoto(msg.imageUrl)) {
+    const img = el('img', { className: 'msg-img', src: msg.imageUrl, alt: 'Attached image', loading: 'lazy' });
+    img.onclick = () => window.open(msg.imageUrl, '_blank');
+    body.append(img);
+  }
+  body.append(editBoxFor(msg), el('div', { className: 'reactions' }));
+
+  const article = el('article', { className: 'msg' }, avatar, body, actions);
+  article.dataset.id = msg.id;
+  article.dataset.edited = String(msg.editedAt || '');
+  return article;
 }
 
-// **bold** support, built from text nodes.
-const formatText = (text) =>
-  text.split(/\*\*(.+?)\*\*/g).map((part, i) => (i % 2 ? el('strong', { textContent: part }) : part));
+// Hidden-by-default inline edit box; .msg.editing reveals it and hides the <p> (CSS).
+function editBoxFor(msg) {
+  const textarea = el('textarea', { value: String(msg.content || ''), maxLength: 2000 });
+  const save = el('button', { className: 'primary', type: 'button', textContent: 'Save' });
+  const cancel = el('button', { type: 'button', textContent: 'Cancel' });
+  save.onclick = () => commitEdit(msg.id, textarea.value.trim());
+  cancel.onclick = () => stopEdit(msg.id);
+  textarea.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); save.click(); }
+    if (e.key === 'Escape') cancel.click();
+  };
+  return el('div', { className: 'edit-box' }, textarea, el('menu', {}, cancel, save));
+}
+
+// **bold**, *italics*, `code`, raw URLs, and @mentions — built entirely from text/element
+// nodes (never innerHTML), same pattern as the original bold-only formatter.
+const MENTION_RE = /@([A-Za-z0-9_]{2,32})/g;
+
+function formatText(text, mentionUids = []) {
+  const mentionSet = new Set(mentionUids);
+  const out = [];
+  // Split on bold/italic/code/url/mention in one pass, keeping delimiters so we know
+  // which kind each chunk is: pattern groups are tried in order per match.
+  const pattern = /\*\*(.+?)\*\*|(?<!\*)\*(?!\*)(.+?)\*(?!\*)|`([^`]+)`|(https?:\/\/[^\s<]+[^\s<.,:;!?'")\]])|@([A-Za-z0-9_]{2,32})/g;
+  let last = 0;
+  let m;
+  while ((m = pattern.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m[1] !== undefined) out.push(el('strong', { textContent: m[1] }));
+    else if (m[2] !== undefined) out.push(el('em', { textContent: m[2] }));
+    else if (m[3] !== undefined) out.push(el('code', { textContent: m[3] }));
+    else if (m[4] !== undefined) out.push(el('a', { href: m[4], target: '_blank', rel: 'noopener noreferrer', textContent: m[4] }));
+    else if (m[5] !== undefined) {
+      const isMe = mentionSet.has(state.me.id) && m[5].toLowerCase() === state.me.name.toLowerCase();
+      out.push(el('span', { className: 'mention' + (isMe ? ' me' : ''), textContent: `@${m[5]}` }));
+    }
+    last = pattern.lastIndex;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+// Flash and scroll to a message already in the feed (used by reply-quote clicks).
+function jumpTo(id) {
+  const node = nodes.get(id);
+  if (!node) return toast('That message isn\u2019t in view right now.');
+  node.scrollIntoView({ behavior: motionOk() ? 'smooth' : 'instant', block: 'center' });
+  node.classList.remove('highlight');
+  void node.offsetWidth;
+  node.classList.add('highlight');
+}
 
 function formatTime(ms) {
   const d = new Date(Number(ms) || Date.now());
@@ -315,7 +577,9 @@ function updateReactions(node, msg) {
 }
 
 // Keyed update: reuse existing nodes instead of rebuilding the whole feed.
-function renderMessages(animate = true) {
+// skipExitAnim is set when switching rooms, so old messages don't play a "removed" animation
+// on a feed the user isn't even looking at anymore.
+function renderMessages(animate = true, skipExitAnim = false) {
   const box = $('messages');
   const feed = $('feed');
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
@@ -324,15 +588,33 @@ function renderMessages(animate = true) {
   const ids = new Set(shown.map((m) => m.id));
 
   for (const [id, node] of nodes) {
-    if (!ids.has(id)) { node.remove(); nodes.delete(id); }
+    if (ids.has(id)) continue;
+    nodes.delete(id);
+    if (!motionOk() || skipExitAnim || !node.isConnected) { node.remove(); continue; }
+    // Soft exit: shrink/fade out in place instead of an instant pop, then detach.
+    node.classList.add('leave');
+    node.addEventListener('animationend', () => node.remove(), { once: true });
   }
 
   let added = false;
+  let newCount = 0;
   shown.forEach((msg, i) => {
     let node = nodes.get(msg.id);
+    if (node && node.dataset.edited !== String(msg.editedAt || '')) {
+      const fresh = createMessage(msg);
+      node.replaceWith(fresh);
+      nodes.set(msg.id, fresh);
+      node = fresh;
+    }
     if (!node) {
       node = createMessage(msg);
-      if (animate) node.classList.add('enter');
+      if (animate && motionOk()) {
+        node.classList.add('enter');
+        // Gentle stagger for messages that arrive together (e.g. first load of a room),
+        // capped so a big backlog doesn't take forever to finish animating.
+        node.style.animationDelay = `${Math.min(newCount, 10) * 45}ms`;
+        newCount++;
+      }
       nodes.set(msg.id, node);
       added = true;
     }
@@ -341,7 +623,7 @@ function renderMessages(animate = true) {
   });
 
   if (!animate || (added && atBottom)) {
-    box.scrollTo({ top: box.scrollHeight, behavior: animate ? 'smooth' : 'instant' });
+    box.scrollTo({ top: box.scrollHeight, behavior: animate && motionOk() ? 'smooth' : 'instant' });
   }
 }
 
@@ -349,7 +631,8 @@ function renderMe() {
   const src = avatarOf(state.me.id, state.me.name);
   $('me-name').textContent = state.me.name;
   $('me-avatar').src = src;
-  $('members').replaceChildren(el('img', { src, alt: state.me.name, title: state.me.name }));
+  withAvatarFallback($('me-avatar'), state.me.name);
+  $('members').replaceChildren(withAvatarFallback(el('img', { src, alt: state.me.name, title: state.me.name }), state.me.name));
 }
 
 /* ---------- actions ---------- */
@@ -373,7 +656,161 @@ function selectRoom(id) {
   openRoom();
 }
 
+// Tiny "launch" pulse on the composer itself, independent of the message animation,
+// so sending feels responsive even before the message round-trips back from the server.
+function pulseComposer() {
+  if (!motionOk()) return;
+  const composer = $('composer');
+  composer.classList.remove('sent');
+  void composer.offsetWidth;
+  composer.classList.add('sent');
+}
+
+/* ---------- reply ---------- */
+
+function startReply(msg) {
+  state.replyTo = msg;
+  $('reply-name').textContent = String(msg.authorName || 'Someone');
+  $('reply-snippet').textContent = isPhoto(msg.imageUrl) && !msg.content ? '📷 Image' : String(msg.content || '');
+  $('reply-bar').classList.add('show');
+  $('message-input').focus();
+}
+
+function cancelReply() {
+  state.replyTo = null;
+  $('reply-bar').classList.remove('show');
+}
+
+$('reply-cancel').onclick = cancelReply;
+
+/* ---------- edit ---------- */
+
+function startEdit(id) {
+  for (const [, node] of nodes) node.classList.remove('editing'); // only one edit box open at a time
+  const node = nodes.get(id);
+  if (!node) return;
+  node.classList.add('editing');
+  const textarea = node.querySelector('.edit-box textarea');
+  textarea.focus();
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+}
+
+function stopEdit(id) {
+  nodes.get(id)?.classList.remove('editing');
+}
+
+async function commitEdit(id, text) {
+  if (!text) return;
+  stopEdit(id);
+  if (cloud && !isPrivate()) {
+    const { fs, db } = cloud;
+    await fs.updateDoc(fs.doc(db, ...path('nexus_messages'), id), { content: text, editedAt: Date.now() })
+      .catch(fail('Edit failed.'));
+  } else {
+    const msg = messages.find((m) => m.id === id);
+    if (!msg) return;
+    msg.content = text;
+    msg.editedAt = Date.now();
+    renderMessages(false);
+  }
+}
+
+/* ---------- image attachment ---------- */
+
+// Same centre-crop-to-JPEG approach as profile pictures, just larger and not square,
+// so it stays well under the Firestore doc size limit and the rules' byte cap.
+async function shrinkAttachment(file) {
+  const img = await createImageBitmap(file);
+  const maxSide = 640;
+  const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+  const w = Math.round(img.width * scale), h = Math.round(img.height * scale);
+  const canvas = el('canvas', { width: w, height: h });
+  canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+  let quality = 0.75;
+  let out = canvas.toDataURL('image/jpeg', quality);
+  while (out.length > 250000 && quality > 0.3) out = canvas.toDataURL('image/jpeg', (quality -= 0.15));
+  return out;
+}
+
+$('attach-btn').onclick = () => $('attach-file').click();
+$('attach-file').onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    state.attach = await shrinkAttachment(file);
+    $('attach-preview').src = state.attach;
+    $('attach-bar').classList.add('show');
+  } catch (err) {
+    fail('Could not read that image.')(err);
+  }
+};
+$('attach-cancel').onclick = cancelAttach;
+function cancelAttach() {
+  state.attach = null;
+  $('attach-file').value = '';
+  $('attach-bar').classList.remove('show');
+}
+
+/* ---------- @mention autocomplete ---------- */
+
+// Who's "in" this room for mention purposes: everyone whose name has appeared in the
+// currently loaded messages, plus yourself — good enough without a dedicated roster.
+function mentionCandidates(prefix) {
+  const seen = new Map();
+  for (const m of messages) {
+    if (m.authorId && m.authorName) seen.set(m.authorId, m.authorName);
+  }
+  seen.set(state.me.id, state.me.name);
+  const p = prefix.toLowerCase();
+  return [...seen.entries()]
+    .filter(([, name]) => name.toLowerCase().startsWith(p))
+    .slice(0, 6);
+}
+
+let mentionActive = -1;
+function renderMentionList(prefix) {
+  const box = $('mention-list');
+  const candidates = mentionCandidates(prefix);
+  if (!candidates.length) { box.classList.remove('show'); box.replaceChildren(); return; }
+  mentionActive = 0;
+  box.replaceChildren(...candidates.map(([uid, name], i) => {
+    const img = el('img', { src: avatarOf(uid, name), alt: '' });
+    withAvatarFallback(img, name);
+    const b = el('button', { type: 'button', className: i === 0 ? 'active' : '' }, img, el('span', { textContent: name }));
+    b.onclick = () => applyMention(name);
+    return b;
+  }));
+  box.classList.add('show');
+}
+
+function closeMentionList() {
+  $('mention-list').classList.remove('show');
+  $('mention-list').replaceChildren();
+  mentionActive = -1;
+}
+
+function applyMention(name) {
+  const input = $('message-input');
+  const before = input.value.slice(0, input.selectionStart).replace(/@([A-Za-z0-9_]*)$/, `@${name} `);
+  const after = input.value.slice(input.selectionStart);
+  input.value = before + after;
+  input.focus();
+  input.setSelectionRange(before.length, before.length);
+  closeMentionList();
+}
+
+// Detects an in-progress "@partial" token right before the caret.
+function currentMentionPrefix(input) {
+  const upToCaret = input.value.slice(0, input.selectionStart);
+  const m = upToCaret.match(/(?:^|\s)@([A-Za-z0-9_]*)$/);
+  return m ? m[1] : null;
+}
+
 async function send(text) {
+  pulseComposer();
+  const reply = state.replyTo;
+  const attach = state.attach;
+  const mentions = extractMentionUids(text);
   const msg = {
     channelId: state.roomId,
     authorId: state.me.id,
@@ -382,18 +819,43 @@ async function send(text) {
     createdAt: Date.now(),
     reactions: {}
   };
+  if (reply) { msg.replyTo = reply.id; msg.replyAuthor = String(reply.authorName || 'Someone'); msg.replySnippet = String(reply.content || '').slice(0, 160); }
+  if (attach) msg.imageUrl = attach;
+  if (mentions.length) msg.mentions = mentions;
+  cancelReply();
+  cancelAttach();
   if (cloud && !isPrivate()) {
     const { fs, db } = cloud;
     try {
       await fs.addDoc(fs.collection(db, ...path('nexus_messages')), msg);
     } catch (err) {
       $('message-input').value ||= text; // don't lose what was typed
+      if (reply) startReply(reply);
+      if (attach) {
+        state.attach = attach;
+        $('attach-preview').src = attach;
+        $('attach-bar').classList.add('show');
+      }
       fail('Failed to send message.')(err);
     }
   } else {
     messages.push({ ...msg, id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}` });
     renderMessages();
   }
+}
+
+// Resolve @name tokens in sent text to uids, using whoever's visible in this room right
+// now (same roster as the autocomplete). Unknown names are left as plain text.
+function extractMentionUids(text) {
+  const seen = new Map();
+  for (const m of messages) if (m.authorId && m.authorName) seen.set(m.authorName.toLowerCase(), m.authorId);
+  seen.set(state.me.name.toLowerCase(), state.me.id);
+  const uids = new Set();
+  for (const m of text.matchAll(MENTION_RE)) {
+    const uid = seen.get(m[1].toLowerCase());
+    if (uid) uids.add(uid);
+  }
+  return [...uids];
 }
 
 async function react(id, emoji) {
@@ -477,7 +939,7 @@ let adminCtx = null;
 
 function print(line = '') {
   const out = $('console-out');
-  out.append(line + '\n');
+  out.append(el('span', { className: 'line', textContent: line + '\n' }));
   out.scrollTop = out.scrollHeight;
 }
 
@@ -503,7 +965,7 @@ const COMMANDS = {
     print('rmspace <name>     delete a space and its messages');
     print('cls                clear the screen');
   },
-  cls() { $('console-out').textContent = ''; },
+  cls() { $('console-out').replaceChildren(); },
   async users() {
     const { docs } = await adminCtx.fs.getDocs(adminCtx.fs.collection(adminCtx.db, 'allowlist'));
     for (const d of docs) print(d.id + (d.data().admin === true ? '  [admin]' : ''));
@@ -592,6 +1054,7 @@ function openDialog(id) {
     pickedPhoto = null;
     $('pfp-file').value = '';
     $('pfp-preview').src = avatarOf(state.me.id, state.me.name);
+    withAvatarFallback($('pfp-preview'), state.me.name);
   }
   dialog.showModal();
 }
@@ -625,6 +1088,7 @@ $('pfp-remove').onclick = () => {
   pickedPhoto = '';
   $('pfp-file').value = '';
   $('pfp-preview').src = avatarFor(state.me.name);
+  withAvatarFallback($('pfp-preview'), state.me.name);
 };
 
 async function savePhoto(photo) {
@@ -644,12 +1108,40 @@ $('menu-btn').onclick = () => drawer(true);
 $('backdrop').onclick = () => drawer(false);
 document.addEventListener('keydown', (e) => e.key === 'Escape' && drawer(false));
 
+$('message-input').oninput = (e) => {
+  if (e.target.value.trim()) noteTyping();
+  else clearTypingSoon();
+  const prefix = currentMentionPrefix(e.target);
+  if (prefix !== null) renderMentionList(prefix);
+  else closeMentionList();
+};
+
+$('message-input').onkeydown = (e) => {
+  const box = $('mention-list');
+  if (!box.classList.contains('show')) return;
+  const items = [...box.children];
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    items[mentionActive]?.classList.remove('active');
+    mentionActive = (mentionActive + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+    items[mentionActive]?.classList.add('active');
+  } else if (e.key === 'Enter' || e.key === 'Tab') {
+    e.preventDefault();
+    items[mentionActive]?.click();
+  } else if (e.key === 'Escape') {
+    closeMentionList();
+  }
+};
+
 $('composer').onsubmit = (e) => {
   e.preventDefault();
+  if ($('mention-list').classList.contains('show')) return; // Enter picks a mention instead of sending
   const input = $('message-input');
   const text = input.value.trim();
-  if (!text) return;
+  if (!text && !state.attach) return;
   input.value = '';
+  clearTypingSoon(); // sending counts as "done typing" — don't wait out the pause timer
+  closeMentionList();
   send(text);
 };
 
